@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>DSP Summer Workout Log</title>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import {
+      getFirestore, collection, doc, onSnapshot, setDoc, updateDoc,
+      addDoc, query, orderBy, arrayUnion, serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+    // ─── PASTE YOUR FIREBASE CONFIG HERE ───────────────────────
+    const firebaseConfig = {
+      apiKey:            "PASTE_YOUR_API_KEY_HERE",
+      authDomain:        "PASTE_YOUR_AUTH_DOMAIN_HERE",
+      projectId:         "PASTE_YOUR_PROJECT_ID_HERE",
+      storageBucket:     "PASTE_YOUR_STORAGE_BUCKET_HERE",
+      messagingSenderId: "PASTE_YOUR_MESSAGING_SENDER_ID_HERE",
+      appId:             "PASTE_YOUR_APP_ID_HERE",
+    };
+    // ───────────────────────────────────────────────────────────
+
+    const app = initializeApp(firebaseConfig);
+    const db  = getFirestore(app);
+
+    const todayStr   = () => new Date().toISOString().slice(0,10);
+    const getWeekKey = () => {
+      const d = new Date(), day = d.getDay();
+      return new Date(new Date().setDate(d.getDate()-day+(day===0?-6:1))).toISOString().slice(0,10);
+    };
+
+    let members = [], feed = [], currentTab = "leaderboard";
+    let dark = localStorage.getItem("dsp_theme") !== "light";
+    let lightboxSrc = null, profileName = null, profileFilter = "All";
+    let logPhotoData = null;
+
+    const TYPE_COLORS = { Lift:"#f97316",Run:"#22c55e",HIIT:"#ec4899",Sports:"#eab308",Swim:"#3b82f6",Bike:"#a855f7",Yoga:"#10b981",Other:"#64748b" };
+    const rankColors  = ["#f59e0b","#94a3b8","#cd7f32"];
+    const rankLabels  = ["1st","2nd","3rd"];
+
+    function applyTheme() {
+      const r = document.documentElement;
+      if (dark) {
+        r.style.setProperty("--bg","#0f1117");
+        r.style.setProperty("--surface","#1a1d27");
+        r.style.setProperty("--border","#2a2d3e");
+        r.style.setProperty("--text","#f1f5f9");
+        r.style.setProperty("--text-sub","#94a3b8");
+        r.style.setProperty("--text-muted","#475569");
+        r.style.setProperty("--accent","#6366f1");
+        r.style.setProperty("--card","#151821");
+        r.style.setProperty("--input-bg","#1a1d27");
+        r.style.setProperty("--pill","#2a2d3e");
+        r.style.setProperty("--header-bg","rgba(15,17,23,0.95)");
+        r.style.setProperty("--green","#22c55e");
+        r.style.setProperty("--red","#f87171");
+        r.style.setProperty("--blue","#60a5fa");
+      } else {
+        r.style.setProperty("--bg","#f8f7f4");
+        r.style.setProperty("--surface","#ffffff");
+        r.style.setProperty("--border","#e8e5df");
+        r.style.setProperty("--text","#1a1a1a");
+        r.style.setProperty("--text-sub","#6b7280");
+        r.style.setProperty("--text-muted","#9ca3af");
+        r.style.setProperty("--accent","#5b5ef7");
+        r.style.setProperty("--card","#ffffff");
+        r.style.setProperty("--input-bg","#fafaf9");
+        r.style.setProperty("--pill","#f1f0ed");
+        r.style.setProperty("--header-bg","rgba(248,247,244,0.95)");
+        r.style.setProperty("--green","#16a34a");
+        r.style.setProperty("--red","#dc2626");
+        r.style.setProperty("--blue","#2563eb");
+      }
+    }
+
+    function render() {
+      applyTheme();
+      const today = todayStr(), weekKey = getWeekKey();
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === currentTab));
+      const knob = document.getElementById("theme-knob");
+      knob.style.left = dark ? "26px" : "3px";
+      knob.style.background = dark ? "#f59e0b" : "#6366f1";
+      knob.textContent = dark ? "D" : "L";
+      document.getElementById("member-count").textContent = `${members.length} members · Summer 2026`;
+      document.querySelectorAll(".tab-content").forEach(t => t.style.display = "none");
+      const lb = document.getElementById("lightbox");
+      lb.style.display = lightboxSrc ? "flex" : "none";
+      if (lightboxSrc) document.getElementById("lightbox-img").src = lightboxSrc;
+      const bb = document.getElementById("bottom-bar");
+      bb.style.display = members.length > 0 ? "flex" : "none";
+      bb.innerHTML = members.slice(0,3).map((m,i) => `
+        <div onclick="goProfile('${m.name.replace(/'/g,"\\'")}') " style="text-align:center;cursor:pointer">
+          <div style="font-size:10px;color:${rankColors[i]};font-weight:700">${rankLabels[i]}</div>
+          <div style="font-size:11px;color:var(--text-sub);font-weight:700">${m.name.split(" ")[0]}</div>
+          <div style="font-size:14px;color:var(--text);font-weight:900">${m.totalWorkouts||0}</div>
+        </div>`).join("");
+      const tab = document.getElementById(`tab-${currentTab}`);
+      if (tab) tab.style.display = "block";
+      if (currentTab==="leaderboard") renderLeaderboard(today);
+      if (currentTab==="feed")        renderFeed();
+      if (currentTab==="log")         renderLog(today);
+      if (currentTab==="rest")        renderRest(today, weekKey);
+      if (currentTab==="profile")     renderProfile(today);
+      if (currentTab==="join")        renderJoin();
+      if (currentTab==="reports")     renderReports(today);
+    }
+
+    function renderLeaderboard(today) {
+      const el = document.getElementById("leaderboard-list");
+      if (!members.length) {
+        el.innerHTML = `<div class="card" style="text-align:center;padding:50px 20px"><div style="color:var(--text-sub);font-size:14px;font-weight:600">No members yet</div><div style="color:var(--text-muted);font-size:13px;margin-top:4px">Head to the Join tab to sign up!</div></div>`;
+        return;
+      }
+      el.innerHTML = members.map((m,i) => {
+        const loggedToday = m.logDates?.includes(today);
+        const restedToday = m.restDates?.includes(today);
+        const avatar = m.photoUrl
+          ? `<img src="${m.photoUrl}" style="width:44px;height:44px;border-radius:50%;object-fit:cover;border:2px solid var(--border);flex-shrink:0">`
+          : `<div style="width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,var(--accent)30,var(--accent)10);display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:800;color:var(--accent);flex-shrink:0">${m.name.charAt(0)}</div>`;
+        const status = loggedToday
+          ? `<span class="pill pill-green">Done</span>`
+          : restedToday ? `<span class="pill pill-blue">Rest</span>`
+          : `<span class="pill pill-red">Not yet</span>`;
+        return `<div class="card member-row" onclick="goProfile('${m.name.replace(/'/g,"\\'")}') " style="${i===0?`background:linear-gradient(135deg,var(--accent)10,var(--surface));border:1.5px solid var(--accent)40`:''}">
+          <div style="font-size:${i<3?16:13}px;color:${rankColors[i]||"var(--text-muted)"};font-weight:800;width:32px;text-align:center;flex-shrink:0">${i<3?rankLabels[i]:i+1}</div>
+          ${avatar}
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:800;font-size:15px;color:var(--text)">${m.name}</div>
+            <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap;align-items:center">
+              <span style="font-size:12px;color:#f97316;font-weight:700">${m.streak||0}d streak</span>${status}
+            </div>
+          </div>
+          <div style="text-align:right;flex-shrink:0">
+            <div style="font-size:26px;font-weight:900;color:${i===0?"var(--accent)":"var(--text)"};line-height:1">${m.totalWorkouts||0}</div>
+            <div style="font-size:10px;color:var(--text-muted);font-weight:700">WORKOUTS</div>
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    function renderFeed() {
+      const el = document.getElementById("feed-list");
+      if (!feed.length) {
+        el.innerHTML = `<div class="card" style="text-align:center;padding:50px 20px"><div style="color:var(--text-sub);font-size:14px;font-weight:600">Nothing here yet</div><div style="color:var(--text-muted);font-size:13px;margin-top:4px">Log a workout to be the first to post!</div></div>`;
+        return;
+      }
+      el.innerHTML = feed.map(item => {
+        const color = TYPE_COLORS[item.type]||"#6366f1";
+        const label = item.customType||item.type;
+        return `<div class="card" style="padding:0;overflow:hidden">
+          ${item.photoUrl?`<img src="${item.photoUrl}" onclick="openLightbox(this.src)" style="width:100%;max-height:300px;object-fit:cover;display:block;cursor:zoom-in">`:""}
+          <div style="padding:16px 18px">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start">
+              <div style="display:flex;align-items:center;gap:10px">
+                <div style="width:38px;height:38px;border-radius:50%;background:${color}20;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:800;color:${color};flex-shrink:0">${label.charAt(0)}</div>
+                <div>
+                  <div style="font-weight:700;font-size:15px;color:var(--text)">${item.memberName}</div>
+                  <span style="background:${color}18;color:${color};border-radius:20px;padding:2px 10px;font-size:11px;font-weight:600">${label}</span>
+                </div>
+              </div>
+              <div style="font-size:11px;color:var(--text-muted);text-align:right;flex-shrink:0;margin-left:8px"><div>${item.day}</div><div>${item.time}</div></div>
+            </div>
+            ${item.notes?`<p style="margin:10px 0 0;font-size:13px;color:var(--text-sub);line-height:1.6">${item.notes}</p>`:""}
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    function renderLog(today) {
+      const sel = document.getElementById("log-name-select");
+      if (!sel) return;
+      const cur = sel.value;
+      sel.innerHTML = `<option value="">Pick your name...</option>` +
+        members.map(m => { const done=m.logDates?.includes(today); return `<option value="${m.name}" ${done?"disabled":""}>${m.name}${done?" (already logged today)":""}</option>`; }).join("");
+      if (cur) sel.value = cur;
+    }
+
+    function renderRest(today, weekKey) {
+      const sel = document.getElementById("rest-name-select");
+      if (!sel) return;
+      sel.innerHTML = `<option value="">Pick your name...</option>` +
+        members.map(m => { const used=m.lastRestWeek===weekKey||m.restDates?.includes(today); return `<option value="${m.name}" ${used?"disabled":""}>${m.name}${used?" (rest already used this week)":""}</option>`; }).join("");
+    }
+
+    function renderProfile(today) {
+      const el = document.getElementById("profile-content");
+      if (!profileName) {
+        const grid = members.map(m => {
+          const photos = feed.filter(f=>f.memberName===m.name&&f.photoUrl);
+          const cover = photos[0]
+            ? `<img src="${photos[0].photoUrl}" style="width:100%;height:100px;object-fit:cover;display:block">`
+            : `<div style="width:100%;height:100px;background:linear-gradient(135deg,var(--accent)20,var(--accent)08);display:flex;align-items:center;justify-content:center;font-size:28px;color:var(--text-muted);font-weight:800">${m.name.charAt(0)}</div>`;
+          return `<div onclick="goProfile('${m.name.replace(/'/g,"\\'")}') " style="background:var(--surface);border:1px solid var(--border);border-radius:16px;overflow:hidden;cursor:pointer">
+            ${cover}
+            <div style="padding:12px">
+              <div style="font-weight:800;font-size:14px;color:var(--text)">${m.name}</div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:4px">${m.streak||0}d streak · ${m.totalWorkouts||0} workouts · ${photos.length} photos</div>
+            </div>
+          </div>`;
+        }).join("");
+        el.innerHTML = `<p class="sub">Pick a member to see their full summer recap.</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">${grid||`<div style="grid-column:1/-1;text-align:center;padding:40px 0;color:var(--text-muted);font-size:13px">No members yet</div>`}</div>`;
+        return;
+      }
+      const member = members.find(m=>m.name===profileName);
+      if (!member) { profileName=null; renderProfile(today); return; }
+      const myFeed    = feed.filter(f=>f.memberName===member.name);
+      const photoItems = myFeed.filter(f=>f.photoUrl);
+      const usedTypes = [...new Set(myFeed.map(f=>f.type))];
+      const filtered  = profileFilter==="All"?myFeed:myFeed.filter(f=>f.type===profileFilter);
+      const weeksMap  = {};
+      myFeed.forEach(f=>{ if(!f.date)return; const d=new Date(f.date),day=d.getDay(); const wk=new Date(new Date(f.date).setDate(d.getDate()-day+(day===0?-6:1))).toISOString().slice(0,10); weeksMap[wk]=(weeksMap[wk]||0)+1; });
+      const weeks = Object.keys(weeksMap).sort().slice(-8);
+      const maxWk = Math.max(...weeks.map(w=>weeksMap[w]),1);
+      const avatar = member.photoUrl
+        ? `<img src="${member.photoUrl}" style="width:56px;height:56px;border-radius:50%;object-fit:cover;border:2px solid var(--border)">`
+        : `<div style="width:56px;height:56px;border-radius:50%;background:linear-gradient(135deg,var(--accent),#818cf8);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:800;color:#fff">${member.name.charAt(0)}</div>`;
+      el.innerHTML = `
+        <button onclick="goProfile(null)" style="display:flex;align-items:center;gap:6px;background:none;border:1px solid var(--border);color:var(--text-sub);font-family:inherit;font-size:13px;cursor:pointer;margin-bottom:20px;padding:8px 14px;border-radius:10px;font-weight:500">← Back</button>
+        <div style="background:linear-gradient(135deg,var(--accent)18,var(--surface));border:1px solid var(--border);border-radius:20px;padding:22px 20px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;gap:14px;margin-bottom:18px">${avatar}<div><div style="font-weight:800;font-size:20px;color:var(--text)">${member.name}</div><div style="font-size:12px;color:var(--text-muted);margin-top:2px">DSP Summer '26</div></div></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+            <div style="background:var(--surface);border-radius:14px;padding:14px 10px;text-align:center;border:1px solid var(--border)"><div style="font-size:22px;font-weight:800;color:var(--accent)">${member.totalWorkouts||0}</div><div style="font-size:10px;color:var(--text-muted);margin-top:3px;font-weight:600">WORKOUTS</div></div>
+            <div style="background:var(--surface);border-radius:14px;padding:14px 10px;text-align:center;border:1px solid var(--border)"><div style="font-size:22px;font-weight:800;color:#f97316">${member.streak||0}</div><div style="font-size:10px;color:var(--text-muted);margin-top:3px;font-weight:600">DAY STREAK</div></div>
+            <div style="background:var(--surface);border-radius:14px;padding:14px 10px;text-align:center;border:1px solid var(--border)"><div style="font-size:22px;font-weight:800;color:var(--green)">${photoItems.length}</div><div style="font-size:10px;color:var(--text-muted);margin-top:3px;font-weight:600">PHOTOS</div></div>
+          </div>
+        </div>
+        ${weeks.length?`<div class="card"><div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:14px">Weekly Activity</div><div style="display:flex;align-items:flex-end;gap:5px;height:64px">${weeks.map(w=>`<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px"><div style="width:100%;height:${Math.max(4,(weeksMap[w]/maxWk)*52)}px;background:linear-gradient(180deg,var(--accent),#818cf8);border-radius:4px"></div><div style="font-size:8px;color:var(--text-muted);white-space:nowrap">${new Date(w+"T12:00:00").toLocaleDateString([],{month:"short",day:"numeric"})}</div></div>`).join("")}</div></div>`:""}
+        ${usedTypes.length?`<div class="card"><div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:12px">Workout Mix</div><div style="display:flex;flex-wrap:wrap;gap:8px">${usedTypes.map(tp=>`<div style="display:flex;align-items:center;gap:6px;background:${TYPE_COLORS[tp]||"#6366f1"}15;border-radius:10px;padding:8px 14px"><span style="font-size:13px;color:${TYPE_COLORS[tp]||"var(--accent)"};font-weight:700">${tp}</span><span style="font-size:12px;color:var(--text-muted)">x${myFeed.filter(f=>f.type===tp).length}</span></div>`).join("")}</div></div>`:""}
+        ${photoItems.length?`<div style="margin-bottom:20px"><div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:12px">Photo Archive (${photoItems.length})</div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px">${photoItems.map(f=>`<div onclick="openLightbox('${f.photoUrl}')" style="position:relative;padding-bottom:100%;overflow:hidden;border-radius:12px;cursor:zoom-in;background:var(--border)"><img src="${f.photoUrl}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"><div style="position:absolute;bottom:0;left:0;right:0;background:linear-gradient(transparent,rgba(0,0,0,0.6));padding:12px 6px 5px"><div style="font-size:9px;color:rgba(255,255,255,0.8);font-weight:500">${f.day}</div></div></div>`).join("")}</div></div>`:""}
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <div style="font-size:13px;font-weight:700;color:var(--text)">Workout Log</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">${["All",...usedTypes].map(tp=>`<button onclick="setProfileFilter('${tp}')" style="background:${profileFilter===tp?"var(--accent)":"var(--pill)"};border:none;color:${profileFilter===tp?"#fff":"var(--text-sub)"};border-radius:8px;padding:4px 11px;font-family:inherit;font-size:11px;cursor:pointer;font-weight:600">${tp}</button>`).join("")}</div>
+          </div>
+          ${filtered.length===0?`<div style="text-align:center;padding:30px 0;color:var(--text-muted);font-size:13px">No workouts yet</div>`:filtered.map((f,i)=>`<div style="display:flex;gap:12px;margin-bottom:14px;align-items:flex-start"><div style="display:flex;flex-direction:column;align-items:center;flex-shrink:0;padding-top:4px"><div style="width:10px;height:10px;border-radius:50%;background:${TYPE_COLORS[f.type]||"var(--accent)"}"></div>${i<filtered.length-1?`<div style="width:2px;flex:1;background:var(--border);min-height:20px;margin-top:4px"></div>`:""}</div><div style="flex:1;background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden">${f.photoUrl?`<img src="${f.photoUrl}" onclick="openLightbox('${f.photoUrl}')" style="width:100%;max-height:160px;object-fit:cover;display:block;cursor:zoom-in">`:""}<div style="padding:12px 14px"><div style="display:flex;justify-content:space-between;align-items:center"><span style="background:${TYPE_COLORS[f.type]||"var(--accent)"}18;color:${TYPE_COLORS[f.type]||"var(--accent)"};border-radius:20px;padding:3px 10px;font-size:12px;font-weight:600">${f.customType||f.type}</span><span style="font-size:11px;color:var(--text-muted)">${f.day} · ${f.time}</span></div>${f.notes?`<p style="margin:8px 0 0;font-size:12px;color:var(--text-sub);line-height:1.6">${f.notes}</p>`:""}</div></div></div>`).join("")}
+        </div>`;
+    }
+
+    function renderJoin() {
+      const el = document.getElementById("join-roster");
+      if (!el) return;
+      document.getElementById("roster-count").textContent = `Current Roster (${members.length})`;
+      el.innerHTML = !members.length
+        ? `<div style="color:var(--text-muted);font-size:13px;text-align:center;padding:20px 0">No one yet — be the first!</div>`
+        : members.map((m,i)=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:${i<members.length-1?"1px solid var(--border)":"none"}"><span style="font-weight:700;font-size:14px;color:var(--text)">${m.name}</span><span style="font-size:12px;color:var(--text-sub)">${m.streak||0}d · ${m.totalWorkouts||0} workouts</span></div>`).join("");
+    }
+
+    function renderReports(today) {
+      const notYet = members.filter(m=>!m.logDates?.includes(today)&&!m.restDates?.includes(today));
+      document.getElementById("stat-logged").textContent  = members.filter(m=>m.logDates?.includes(today)).length;
+      document.getElementById("stat-resting").textContent = members.filter(m=>m.restDates?.includes(today)).length;
+      document.getElementById("stat-notyet").textContent  = notYet.length;
+      document.getElementById("evening-msg").textContent  = notYet.length===0
+        ? `DSP Workout Log - 9PM Check\nEveryone logged today! Locked in.`
+        : `DSP Workout Log - 9PM Check\nStill need to log:\n${notYet.map(m=>`- ${m.name}`).join("\n")}\n\nLog or claim rest before midnight or your streak resets!`;
+      document.getElementById("morning-msg").textContent  = notYet.length===0
+        ? `DSP Workout Log - Morning Report\nEveryone came through yesterday.\nNew day - keep that streak going!`
+        : `DSP Workout Log - Morning Report\nMissed yesterday:\n${notYet.map(m=>`- ${m.name}`).join("\n")}\n\nNew day, fresh start. Don't let the squad down.`;
+    }
+
+    // ── Global actions ────────────────────────────────────────
+    window.switchTab = t => { currentTab=t; if(t!=="profile")profileName=null; render(); window.scrollTo(0,0); };
+    window.goProfile = n => { profileName=n; profileFilter="All"; currentTab="profile"; render(); window.scrollTo(0,0); };
+    window.setProfileFilter = f => { profileFilter=f; render(); };
+    window.toggleTheme = () => { dark=!dark; localStorage.setItem("dsp_theme",dark?"dark":"light"); render(); };
+    window.openLightbox = src => { lightboxSrc=src; render(); };
+    window.closeLightbox = () => { lightboxSrc=null; render(); };
+
+    window.handleJoin = async () => {
+      const name  = document.getElementById("join-name").value.trim();
+      const phone = document.getElementById("join-phone").value.trim();
+      const errEl = document.getElementById("join-error");
+      const okEl  = document.getElementById("join-ok");
+      errEl.style.display="none"; okEl.style.display="none";
+      if (!name) return;
+      if (members.find(m=>m.name.toLowerCase()===name.toLowerCase())) {
+        errEl.textContent="That name is already taken — try adding your last initial!";
+        errEl.style.display="block"; return;
+      }
+      await setDoc(doc(db,"members",name.toLowerCase().replace(/\s+/g,"-")),{
+        name, phone, totalWorkouts:0, streak:0, logDates:[], restDates:[], lastRestWeek:"",
+      });
+      document.getElementById("join-name").value="";
+      document.getElementById("join-phone").value="";
+      okEl.style.display="block";
+      setTimeout(()=>okEl.style.display="none",4000);
+    };
+
+    window.handlePhotoChange = e => {
+      const file = e.target.files[0]; if (!file) return;
+      // Resize photo before storing to keep Firestore doc small
+      const img = new Image();
+      const reader = new FileReader();
+      reader.onload = ev => {
+        img.onload = () => {
+          const canvas = document.createElement("canvas");
+          const MAX = 800;
+          let w = img.width, h = img.height;
+          if (w > MAX) { h = h*(MAX/w); w = MAX; }
+          if (h > MAX) { w = w*(MAX/h); h = MAX; }
+          canvas.width=w; canvas.height=h;
+          canvas.getContext("2d").drawImage(img,0,0,w,h);
+          logPhotoData = canvas.toDataURL("image/jpeg",0.7);
+          document.getElementById("photo-preview").src = logPhotoData;
+          document.getElementById("photo-preview").style.display="block";
+          document.getElementById("photo-placeholder").style.display="none";
+          document.getElementById("remove-photo-btn").style.display="inline";
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    };
+
+    window.removePhoto = () => {
+      logPhotoData=null;
+      document.getElementById("photo-preview").style.display="none";
+      document.getElementById("photo-placeholder").style.display="block";
+      document.getElementById("remove-photo-btn").style.display="none";
+      document.getElementById("photo-input").value="";
+    };
+
+    window.selectType = tp => {
+      document.getElementById("log-type-selected").value=tp;
+      document.querySelectorAll(".type-btn").forEach(b=>{
+        const active=b.dataset.type===tp;
+        b.style.background=active?(TYPE_COLORS[tp]||"var(--accent)"):"var(--pill)";
+        b.style.color=active?"#fff":"var(--text-sub)";
+      });
+      const cr=document.getElementById("custom-activity-row");
+      if(cr) cr.style.display=tp==="Other"?"block":"none";
+    };
+
+    window.handleLog = async () => {
+      const today   = todayStr();
+      const logName = document.getElementById("log-name-select").value;
+      const logType = document.getElementById("log-type-selected").value;
+      const logNotes= document.getElementById("log-notes").value;
+      const customAct = document.getElementById("custom-activity")?.value||"";
+      const btn  = document.getElementById("log-btn");
+      const okEl = document.getElementById("log-ok");
+      if (!logName) return;
+      const member = members.find(m=>m.name===logName);
+      if (!member||member.logDates?.includes(today)) return;
+      btn.textContent="Saving..."; btn.disabled=true;
+      try {
+        const now = new Date();
+        await addDoc(collection(db,"feed"),{
+          memberName:logName, type:logType,
+          customType:logType==="Other"&&customAct?customAct:"",
+          notes:logNotes,
+          photoUrl: logPhotoData||"",
+          date:today,
+          day:now.toLocaleDateString([],{weekday:"short",month:"short",day:"numeric"}),
+          time:now.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}),
+          createdAt:serverTimestamp(),
+        });
+        await updateDoc(doc(db,"members",member.id),{
+          totalWorkouts:(member.totalWorkouts||0)+1,
+          streak:(member.streak||0)+1,
+          logDates:arrayUnion(today),
+          ...(logPhotoData&&!member.photoUrl?{photoUrl:logPhotoData}:{}),
+        });
+        document.getElementById("log-name-select").value="";
+        document.getElementById("log-notes").value="";
+        window.removePhoto();
+        okEl.style.display="block";
+        setTimeout(()=>okEl.style.display="none",3000);
+      } catch(err) {
+        alert("Error saving: "+err.message+"\n\nMake sure Firestore is set up in Firebase console.");
+      }
+      btn.textContent="Log My Workout"; btn.disabled=false;
+    };
+
+    window.handleRest = async () => {
+      const today   = todayStr();
+      const weekKey = getWeekKey();
+      const name    = document.getElementById("rest-name-select").value;
+      const okEl    = document.getElementById("rest-ok");
+      if (!name) return;
+      const member  = members.find(m=>m.name===name);
+      if (!member) return;
+      await updateDoc(doc(db,"members",member.id),{ restDates:arrayUnion(today), lastRestWeek:weekKey });
+      document.getElementById("rest-name-select").value="";
+      okEl.style.display="block";
+      setTimeout(()=>okEl.style.display="none",3000);
+    };
+
+    // ── Firebase listeners ─────────────────────────────────────
+    document.getElementById("loading").style.display="flex";
+    document.getElementById("app").style.display="none";
+
+    onSnapshot(collection(db,"members"), snap => {
+      members = snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.totalWorkouts||0)-(a.totalWorkouts||0));
+      document.getElementById("loading").style.display="none";
+      document.getElementById("app").style.display="block";
+      render();
+    }, err => {
+      document.getElementById("loading").innerHTML=`<div style="color:#f87171;font-size:14px;text-align:center;padding:20px">Connection failed.<br><br>${err.message}<br><br>Make sure Firestore is enabled in your Firebase console.</div>`;
+    });
+
+    onSnapshot(query(collection(db,"feed"),orderBy("createdAt","desc")), snap => {
+      feed = snap.docs.map(d=>({id:d.id,...d.data()}));
+      render();
+    });
+  </script>
+
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+    :root{--bg:#0f1117;--surface:#1a1d27;--border:#2a2d3e;--text:#f1f5f9;--text-sub:#94a3b8;--text-muted:#475569;--accent:#6366f1;--card:#151821;--input-bg:#1a1d27;--pill:#2a2d3e;--header-bg:rgba(15,17,23,0.95);--green:#22c55e;--red:#f87171;--blue:#60a5fa}
+    body{font-family:'Nunito','Helvetica Neue',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;padding-bottom:80px;transition:background 0.3s,color 0.3s}
+    #loading{display:flex;align-items:center;justify-content:center;min-height:100vh;flex-direction:column;gap:16px}
+    .spinner{width:40px;height:40px;border:3px solid var(--border);border-top:3px solid var(--accent);border-radius:50%;animation:spin 0.8s linear infinite}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    header{position:sticky;top:0;z-index:100;background:var(--header-bg);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);padding:0 16px}
+    .header-inner{max-width:680px;margin:0 auto}
+    .header-top{display:flex;align-items:center;justify-content:space-between;padding:16px 0 4px}
+    .app-title{font-size:20px;font-weight:900;color:var(--text);letter-spacing:-0.5px;line-height:1.2}
+    .app-sub{font-size:11px;color:var(--text-muted);margin-top:2px;font-weight:600}
+    .theme-toggle{background:var(--pill);border:1px solid var(--border);border-radius:50px;width:52px;height:28px;cursor:pointer;position:relative;transition:all 0.3s;flex-shrink:0}
+    .theme-knob{position:absolute;top:3px;width:20px;height:20px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#fff;transition:left 0.3s}
+    .tabs{display:flex;overflow-x:auto;scrollbar-width:none;gap:4px;padding-bottom:0}
+    .tabs::-webkit-scrollbar{display:none}
+    .tab-btn{background:none;border:none;color:var(--text-sub);font-family:inherit;font-size:12px;font-weight:700;padding:8px 14px;border-radius:10px;cursor:pointer;white-space:nowrap;flex-shrink:0;transition:all 0.2s;margin-bottom:8px}
+    .tab-btn.active{background:var(--accent);color:#fff}
+    main{max-width:680px;margin:0 auto;padding:20px 16px}
+    .tab-content{display:none}
+    .card{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:20px;margin-bottom:14px;box-shadow:0 2px 8px rgba(0,0,0,0.15)}
+    .member-row{display:flex;align-items:center;gap:14px;cursor:pointer;padding:14px 18px}
+    .pill{border-radius:20px;padding:1px 8px;font-size:11px;font-weight:700}
+    .pill-green{background:#22c55e20;color:var(--green)}
+    .pill-blue{background:#3b82f620;color:var(--blue)}
+    .pill-red{background:#f8717120;color:var(--red)}
+    .inp{width:100%;background:var(--input-bg);border:1.5px solid var(--border);color:var(--text);border-radius:12px;padding:13px 16px;font-family:inherit;font-size:15px;outline:none;appearance:none}
+    .inp::placeholder{color:var(--text-muted)}
+    label.lbl{font-size:12px;font-weight:700;color:var(--text-sub);display:block;margin-bottom:8px}
+    .big-btn{width:100%;border:none;border-radius:14px;padding:17px;font-family:inherit;font-size:16px;font-weight:800;cursor:pointer;transition:all 0.2s}
+    .big-btn-primary{background:linear-gradient(135deg,var(--accent),#818cf8);color:#fff}
+    .big-btn-blue{background:linear-gradient(135deg,#1d4ed8,#3b82f6);color:#fff}
+    .alert-ok{background:#22c55e18;border:1.5px solid #22c55e40;border-radius:14px;padding:14px 18px;margin-bottom:16px;color:var(--green);font-weight:700;display:none}
+    .alert-err{background:#f8717118;border:1.5px solid #f8717140;border-radius:14px;padding:14px 18px;margin-bottom:16px;color:var(--red);font-weight:700;display:none}
+    .alert-blue{background:#3b82f618;border:1.5px solid #3b82f640;border-radius:14px;padding:14px 18px;margin-bottom:16px;color:var(--blue);font-weight:700;display:none}
+    .type-btn{border:none;border-radius:12px;padding:9px 16px;font-family:inherit;font-size:13px;font-weight:700;cursor:pointer;transition:all 0.15s;background:var(--pill);color:var(--text-sub)}
+    .photo-drop{border:2px dashed var(--border);border-radius:14px;padding:32px 20px;text-align:center;cursor:pointer;background:var(--input-bg);overflow:hidden}
+    #lightbox{position:fixed;inset:0;background:rgba(0,0,0,0.92);z-index:9999;display:none;align-items:center;justify-content:center;padding:16px}
+    #bottom-bar{position:fixed;bottom:0;left:0;right:0;background:var(--header-bg);backdrop-filter:blur(12px);border-top:1px solid var(--border);padding:10px 20px;display:none;justify-content:center;gap:40px;z-index:99}
+    p.sub{font-size:13px;color:var(--text-sub);margin-bottom:18px;margin-top:0}
+  </style>
+</head>
+<body>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div style="color:var(--text-muted);font-size:13px">Connecting to database...</div>
+</div>
+
+<div id="app" style="display:none">
+
+  <div id="lightbox" onclick="closeLightbox()">
+    <img id="lightbox-img" src="" alt="" style="max-width:100%;max-height:88vh;border-radius:16px;object-fit:contain">
+    <button onclick="closeLightbox()" style="position:absolute;top:20px;right:20px;background:rgba(255,255,255,0.15);border:none;color:#fff;font-size:20px;width:40px;height:40px;border-radius:50%;cursor:pointer">×</button>
+  </div>
+
+  <header>
+    <div class="header-inner">
+      <div class="header-top">
+        <div>
+          <div class="app-title">DSP Summer<br>Workout Log</div>
+          <div class="app-sub" id="member-count">0 members · Summer 2026</div>
+        </div>
+        <button class="theme-toggle" onclick="toggleTheme()">
+          <div class="theme-knob" id="theme-knob" style="left:26px;background:#f59e0b">D</div>
+        </button>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="leaderboard" onclick="switchTab('leaderboard')">Leaderboard</button>
+        <button class="tab-btn" data-tab="feed" onclick="switchTab('feed')">Feed</button>
+        <button class="tab-btn" data-tab="log" onclick="switchTab('log')">Log Workout</button>
+        <button class="tab-btn" data-tab="rest" onclick="switchTab('rest')">Rest Day</button>
+        <button class="tab-btn" data-tab="profile" onclick="switchTab('profile')">My Progress</button>
+        <button class="tab-btn" data-tab="join" onclick="switchTab('join')">Join</button>
+        <button class="tab-btn" data-tab="reports" onclick="switchTab('reports')">Reports</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+
+    <div id="tab-leaderboard" class="tab-content">
+      <p class="sub">Ranked by total workouts. Tap anyone to see their progress.</p>
+      <div id="leaderboard-list"></div>
+    </div>
+
+    <div id="tab-feed" class="tab-content">
+      <p class="sub">Everyone's sessions. Tap any photo to expand.</p>
+      <div id="feed-list"></div>
+    </div>
+
+    <div id="tab-log" class="tab-content">
+      <p class="sub">Log today's session and keep that streak alive.</p>
+      <div class="alert-ok" id="log-ok">Workout logged! Streak updated.</div>
+      <div class="card">
+        <label class="lbl">Who are you?</label>
+        <select id="log-name-select" class="inp"><option value="">Pick your name...</option></select>
+      </div>
+      <div class="card">
+        <label class="lbl">What kind of workout?</label>
+        <input type="hidden" id="log-type-selected" value="Lift">
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <button class="type-btn" data-type="Lift" onclick="selectType('Lift')" style="background:#f97316;color:#fff">Lift</button>
+          <button class="type-btn" data-type="Run" onclick="selectType('Run')">Run</button>
+          <button class="type-btn" data-type="HIIT" onclick="selectType('HIIT')">HIIT</button>
+          <button class="type-btn" data-type="Sports" onclick="selectType('Sports')">Sports</button>
+          <button class="type-btn" data-type="Swim" onclick="selectType('Swim')">Swim</button>
+          <button class="type-btn" data-type="Bike" onclick="selectType('Bike')">Bike</button>
+          <button class="type-btn" data-type="Yoga" onclick="selectType('Yoga')">Yoga</button>
+          <button class="type-btn" data-type="Other" onclick="selectType('Other')">Other</button>
+        </div>
+        <div id="custom-activity-row" style="display:none;margin-top:14px">
+          <label class="lbl" style="margin-bottom:6px">What activity?</label>
+          <input id="custom-activity" class="inp" placeholder="e.g. Rock climbing, Pickleball, Boxing...">
+        </div>
+      </div>
+      <div class="card">
+        <label class="lbl">Add a note (optional)</label>
+        <textarea id="log-notes" class="inp" rows="3" placeholder="How'd it go? PR? New exercise? Flex a little." style="resize:vertical"></textarea>
+      </div>
+      <div class="card">
+        <label class="lbl">Upload a photo (optional)</label>
+        <div class="photo-drop" onclick="document.getElementById('photo-input').click()">
+          <img id="photo-preview" src="" style="display:none;width:100%;max-height:260px;object-fit:cover;border-radius:12px">
+          <div id="photo-placeholder">
+            <div style="font-size:14px;color:var(--text-sub);font-weight:600">Tap to add photo proof</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:4px">JPG or PNG — auto-compressed</div>
+          </div>
+        </div>
+        <input id="photo-input" type="file" accept="image/*" onchange="handlePhotoChange(event)" style="display:none">
+        <button id="remove-photo-btn" onclick="removePhoto()" style="display:none;background:none;border:none;color:var(--text-muted);font-size:12px;cursor:pointer;margin-top:8px;font-family:inherit">Remove photo</button>
+      </div>
+      <button id="log-btn" class="big-btn big-btn-primary" onclick="handleLog()">Log My Workout</button>
+    </div>
+
+    <div id="tab-rest" class="tab-content">
+      <p class="sub">Everyone needs a rest day. Use it wisely — you only get one per week.</p>
+      <div style="background:#f9731615;border:1.5px solid #f9731640;border-radius:14px;padding:16px 18px;margin-bottom:18px">
+        <div style="font-weight:800;color:#f97316;margin-bottom:6px">The Rules</div>
+        <div style="font-size:13px;color:var(--text-sub);line-height:1.8">
+          • 1 rest day allowed per week<br>
+          • Claim it before midnight to protect your streak<br>
+          • Rest days don't count toward your workout total<br>
+          • Miss a day without claiming = streak reset to 0
+        </div>
+      </div>
+      <div class="alert-blue" id="rest-ok">Rest day claimed! Your streak is safe.</div>
+      <div class="card">
+        <label class="lbl">Who's taking a rest day?</label>
+        <select id="rest-name-select" class="inp"><option value="">Pick your name...</option></select>
+      </div>
+      <button class="big-btn big-btn-blue" onclick="handleRest()">Claim My Rest Day</button>
+    </div>
+
+    <div id="tab-profile" class="tab-content">
+      <div id="profile-content"></div>
+    </div>
+
+    <div id="tab-join" class="tab-content">
+      <p class="sub">Anyone with the link can join. Drop your name and you're on the board.</p>
+      <div class="alert-ok" id="join-ok">You're in! Check the leaderboard.</div>
+      <div class="alert-err" id="join-error"></div>
+      <div class="card">
+        <label class="lbl">Your name</label>
+        <input id="join-name" class="inp" placeholder="First name + last initial (e.g. Jake F.)" onkeydown="if(event.key==='Enter')handleJoin()">
+      </div>
+      <div class="card">
+        <label class="lbl">Phone number <span style="color:var(--text-muted);font-weight:500">(optional — for daily texts)</span></label>
+        <input id="join-phone" class="inp" type="tel" placeholder="+1 (555) 000-0000">
+      </div>
+      <button class="big-btn big-btn-primary" onclick="handleJoin()" style="margin-bottom:14px">Join the Challenge</button>
+      <div class="card">
+        <div style="font-weight:800;font-size:14px;color:var(--text);margin-bottom:14px" id="roster-count">Current Roster (0)</div>
+        <div id="join-roster"></div>
+      </div>
+    </div>
+
+    <div id="tab-reports" class="tab-content">
+      <p class="sub">Preview the texts that go out each day to keep everyone accountable.</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:20px">
+        <div class="card" style="padding:14px 10px;text-align:center"><div style="font-size:24px;font-weight:900;color:var(--green)" id="stat-logged">0</div><div style="font-size:10px;color:var(--text-muted);font-weight:700;margin-top:3px">LOGGED TODAY</div></div>
+        <div class="card" style="padding:14px 10px;text-align:center"><div style="font-size:24px;font-weight:900;color:var(--blue)" id="stat-resting">0</div><div style="font-size:10px;color:var(--text-muted);font-weight:700;margin-top:3px">RESTING</div></div>
+        <div class="card" style="padding:14px 10px;text-align:center"><div style="font-size:24px;font-weight:900;color:var(--red)" id="stat-notyet">0</div><div style="font-size:10px;color:var(--text-muted);font-weight:700;margin-top:3px">NOT YET</div></div>
+      </div>
+      <div style="margin-bottom:14px">
+        <div style="font-weight:800;font-size:14px;color:var(--text);margin-bottom:10px">9PM Evening Text</div>
+        <div class="card" style="padding:16px"><pre id="evening-msg" style="font-family:inherit;font-size:13px;color:var(--text-sub);white-space:pre-wrap;line-height:1.8;margin:0"></pre></div>
+      </div>
+      <div>
+        <div style="font-weight:800;font-size:14px;color:var(--text);margin-bottom:10px">9AM Morning Text</div>
+        <div class="card" style="padding:16px"><pre id="morning-msg" style="font-family:inherit;font-size:13px;color:var(--text-sub);white-space:pre-wrap;line-height:1.8;margin:0"></pre></div>
+      </div>
+    </div>
+
+  </main>
+
+  <div id="bottom-bar"></div>
+</div>
+
+</body>
+</html>
